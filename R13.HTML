@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Radar de Oportunidades</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster/dist/MarkerCluster.css"/>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster/dist/MarkerCluster.Default.css"/>
+  <style>
+    body { margin:0; display:flex; height:100vh; font-family:Arial, sans-serif; }
+    #panel { width:320px; overflow:auto; padding:12px; background:#f9f9f9; border-right:1px solid #ccc; }
+    #map { flex:1; }
+    .section { margin-bottom:15px; }
+    label { font-weight:bold; display:block; margin:6px 0; }
+    input, select, button, textarea { width:100%; padding:5px; margin:3px 0; }
+    button { cursor:pointer; background:#1976d2; color:white; border:none; border-radius:4px; padding:8px; }
+    button.light { background:#e0e0e0; color:black; }
+    .metrics span { display:block; margin:4px 0; }
+    .center-pin { background:red; border-radius:50%; width:18px; height:18px; border:2px solid white; }
+  </style>
+</head>
+<body>
+  <div id="panel">
+    <h2>Radar de Oportunidades</h2>
+
+    <!-- Búsqueda -->
+    <div class="section">
+      <label>Zona de análisis</label>
+      <input id="searchInput" placeholder="Dirección, ciudad o lugar (ej: Gran Vía, Madrid)">
+      <button id="btnSearch">🔍 Buscar</button>
+      <button id="btnPickCenter" class="light">📍 Marcar en mapa</button>
+      <button id="btnMyPos" class="light">🎯 Mi ubicación</button>
+    </div>
+
+    <!-- Radio -->
+    <div class="section">
+      <label>Radio (m)</label>
+      <input id="radiusInput" type="number" value="1500" min="100" max="10000" step="100">
+    </div>
+
+    <!-- Carga negocios -->
+    <div class="section">
+      <button id="btnLoad">📂 Cargar negocios</button>
+      <div id="loadStatus"></div>
+    </div>
+
+    <!-- Filtros dinámicos -->
+    <div class="section">
+      <label>Categorías detectadas</label>
+      <input type="text" id="filterSearch" placeholder="Buscar categoría..."/>
+      <div id="dynamicCategories" style="max-height:200px; overflow:auto; border:1px solid #ccc; padding:4px;"></div>
+    </div>
+
+    <!-- Métricas -->
+    <div class="section metrics">
+      <h3>Métricas</h3>
+      <span>Total negocios: <b id="mTotal">0</b></span>
+      <span>Densidad: <b id="mDens">0</b> negocios/km²</span>
+      <span>Diversidad: <b id="mDiv">0</b> categorías</span>
+      <span>Score: <b id="mScore">0</b></span>
+    </div>
+
+    <!-- Registrar negocio -->
+    <div class="section">
+      <button id="btnToggleForm" class="light">➕ Registrar negocio</button>
+      <div id="bizForm" style="display:none; margin-top:10px;">
+        <label>Nombre</label><input id="bizName">
+        <label>Categoría</label><input id="bizCat">
+        <label>Contacto</label><input id="bizContact">
+        <label>Notas</label><textarea id="bizNotes"></textarea>
+        <label>Dirección</label><input id="bizAddress">
+        <label>Latitud</label><input id="bizLat" readonly>
+        <label>Longitud</label><input id="bizLon" readonly>
+        <button id="btnPickBiz" class="light">📍 Marcar ubicación</button>
+        <button id="btnSaveBiz">💾 Guardar</button>
+        <button id="btnCancelPick" class="light">Cancelar</button>
+      </div>
+    </div>
+
+    <!-- Exportar -->
+    <div class="section">
+      <h3>Exportar</h3>
+      <button id="btnCSV">📑 CSV</button>
+      <button id="btnPDF">📄 PDF</button>
+      <button id="btnGEO">🌍 GeoJSON</button>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <!-- Librerías -->
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet.markercluster/dist/leaflet.markercluster.js"></script>
+  <script src="https://unpkg.com/leaflet.heat/dist/leaflet-heat.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.0/papaparse.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+  <script>
+    // --- MAPA ---
+    const map = L.map('map').setView([40.4168, -3.7038], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19}).addTo(map);
+    let centerMarker, analysisCircle;
+    let clusters = L.markerClusterGroup(); let heat = L.heatLayer([], {radius:25});
+    map.addLayer(clusters); map.addLayer(heat);
+
+    // --- VARS ---
+    const E = id => document.getElementById(id);
+    let pois = [], userBiz = [];
+    let modePickCenter = false, modePickBusiness = false, pickBizMarker;
+
+    // --- FUNCIONES AUX ---
+    async function geocode(q) {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}`;
+      return await (await fetch(url)).json();
+    }
+    async function reverseGeocode(lat,lon) {
+      const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`;
+      return await (await fetch(url)).json();
+    }
+    function setAnalysisCenter(lat, lon) {
+      if (centerMarker) map.removeLayer(centerMarker);
+      centerMarker = L.marker([lat, lon], {icon:L.divIcon({className:'center-pin'})}).addTo(map);
+      refreshCircleRadius();
+    }
+    function refreshCircleRadius() {
+      if (!centerMarker) return;
+      const r = parseInt(E('radiusInput').value || '1500', 10);
+      if (analysisCircle) map.removeLayer(analysisCircle);
+      analysisCircle = L.circle(centerMarker.getLatLng(), {radius:r, color:'blue', fill:false}).addTo(map);
+    }
+    function clearLayer(layer) { layer.clearLayers(); }
+
+    // --- CARGA POIs ---
+    async function loadPOIs() {
+      if (!centerMarker) return alert('Primero marca una zona.');
+      E('btnLoad').disabled = true; E('loadStatus').textContent = 'Cargando...';
+      clearLayer(clusters); heat.setLatLngs([]); pois = [];
+      const {lat, lng} = centerMarker.getLatLng(); const r = parseInt(E('radiusInput').value || '1500', 10);
+      const query = `
+        [out:json][timeout:25];
+        (
+          node["shop"](around:${r},${lat},${lng});
+          node["amenity"](around:${r},${lat},${lng});
+          node["office"](around:${r},${lat},${lng});
+          node["tourism"](around:${r},${lat},${lng});
+        );
+        out body;`;
+      try {
+        const data = await (await fetch('https://overpass-api.de/api/interpreter', {method:'POST', body:query})).json();
+        data.elements.forEach(el=>{
+          const cat = el.tags.shop || el.tags.amenity || el.tags.office || el.tags.tourism || 'otro';
+          const name = el.tags.name || 'Sin nombre';
+          const address = [el.tags['addr:street']||'', el.tags['addr:housenumber']||'', el.tags['addr:city']||''].join(' ').trim();
+          const poi = {id:el.id, lat:el.lat, lon:el.lon, name, cat, address};
+          pois.push(poi);
+        });
+        buildCategoryFilters();
+        applyCategoryFilter();
+        updateMetrics();
+        E('loadStatus').textContent = `${pois.length} negocios cargados`;
+      } catch (e) {
+        E('loadStatus').textContent = 'Error al cargar.';
+      }
+      E('btnLoad').disabled = false;
+    }
+
+    // --- FILTROS DINÁMICOS ---
+    function buildCategoryFilters() {
+      const cats = [...new Set(pois.map(p=>p.cat))].sort();
+      const cont = E('dynamicCategories'); cont.innerHTML = '';
+      cats.forEach(cat=>{
+        const div = document.createElement('div');
+        div.innerHTML = `<label><input type="checkbox" class="chkCat" value="${cat}" checked> ${cat}</label>`;
+        cont.appendChild(div);
+      });
+    }
+    function applyCategoryFilter() {
+      const selected = [...document.querySelectorAll('.chkCat:checked')].map(c=>c.value);
+      clearLayer(clusters); heat.setLatLngs([]);
+      pois.filter(p=>selected.includes(p.cat)).forEach(p=>{
+        const marker = L.marker([p.lat,p.lon]).bindPopup(`<b>${p.name}</b><br>${p.cat}<br>${p.address}`);
+        clusters.addLayer(marker); heat.addLatLng([p.lat,p.lon]);
+      });
+      userBiz.forEach(p=>{
+        if (selected.includes(p.cat)) {
+          const m = L.marker([p.lat,p.lon], {icon:L.divIcon({className:'center-pin', html:'★'})})
+            .bindPopup(`<b>${p.name}</b><br>${p.cat}<br>${p.address}`);
+          clusters.addLayer(m); heat.addLatLng([p.lat,p.lon]);
+        }
+      });
+      map.addLayer(clusters); map.addLayer(heat);
+    }
+    document.addEventListener('change', e=>{
+      if (e.target.classList.contains('chkCat')) applyCategoryFilter();
+    });
+    E('filterSearch').oninput = e=>{
+      const q = e.target.value.toLowerCase();
+      document.querySelectorAll('#dynamicCategories label').forEach(l=>{
+        l.style.display = l.textContent.toLowerCase().includes(q)?'':'none';
+      });
+    };
+
+    // --- MÉTRICAS ---
+    function updateMetrics() {
+      const total = pois.length + userBiz.length;
+      E('mTotal').textContent = total;
+      const r = parseInt(E('radiusInput').value || '1500', 10);
+      const areaKm2 = Math.PI * Math.pow(r / 1000, 2);
+      E('mDens').textContent = (total / areaKm2).toFixed(1);
+      const diversity = new Set([...pois.map(p => p.cat), ...userBiz.map(p => p.cat)]).size;
+      E('mDiv').textContent = diversity;
+      E('mScore').textContent = Math.min(100, Math.round((diversity * 15) + (total / 10)));
+    }
+
+    // --- NEGOCIOS USUARIO ---
+    function startPickBusiness() { modePickBusiness = true; }
+    function cancelPickBusiness() {
+      modePickBusiness = false; if (pickBizMarker) { map.removeLayer(pickBizMarker); pickBizMarker = null; }
+    }
+    async function saveBusiness() {
+      const name = E('bizName').value.trim();
+      const cat = E('bizCat').value.trim() || 'otro';
+      const contact = E('bizContact').value.trim();
+      const notes = E('bizNotes').value.trim();
+      const lat = parseFloat(E('bizLat').value);
+      const lon = parseFloat(E('bizLon').value);
+      const address = E('bizAddress').value.trim();
+      if (!name || !cat || !address || isNaN(lat) || isNaN(lon)) { alert('Faltan datos.'); return; }
+      const biz = {id:'user-'+Date.now(), name, cat, contact, notes, lat, lon, address};
+      userBiz.push(biz);
+      E('bizName').value=E('bizCat').value=E('bizContact').value=E('bizNotes').value=E('bizAddress').value=E('bizLat').value=E('bizLon').value='';
+      cancelPickBusiness();
+      E('bizForm').style.display='none'; E('btnToggleForm').textContent='➕ Registrar negocio';
+      applyCategoryFilter(); updateMetrics();
+    }
+
+    // --- EXPORTAR ---
+    function exportCSV() {
+      const all=[...pois,...userBiz]; if(!all.length)return alert('No hay datos.');
+      const csv=Papa.unparse(all); const blob=new Blob([csv],{type:'text/csv'}); const url=URL.createObjectURL(blob);
+      const a=document.createElement('a'); a.href=url;a.download='negocios.csv';a.click();URL.revokeObjectURL(url);
+    }
+    function exportGeoJSON() {
+      const all=[...pois,...userBiz]; if(!all.length)return alert('No hay datos.');
+      const geojson={type:'FeatureCollection',features:all.map(p=>({type:'Feature',geometry:{type:'Point',coordinates:[p.lon,p.lat]},properties:{...p}}))};
+      const blob=new Blob([JSON.stringify(geojson,null,2)],{type:'application/json'});
+      const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='negocios.geojson';a.click();URL.revokeObjectURL(url);
+    }
+    async function exportPDF() {
+      const all=[...pois,...userBiz]; if(!all.length)return alert('No hay datos.');
+      const { jsPDF }=window.jspdf; const doc=new jsPDF(); doc.setFontSize(14); doc.text('Radar de Oportunidades',14,20); doc.setFontSize(10);
+      all.slice(0,60).forEach((p,i)=>{ doc.text(`${p.name} — ${p.cat} — ${p.address}`,14,30+i*5); }); doc.save('negocios.pdf');
+    }
+
+    // --- EVENTOS ---
+    E('btnSearch').onclick=async()=>{const q=(E('searchInput').value||'').trim();if(!q){if(!centerMarker)alert('Escribe una dirección.');return;}const res=await geocode(q);if(res.length){setAnalysisCenter(parseFloat(res[0].lat),parseFloat(res[0].lon));map.setView([res[0].lat,res[0].lon],15);}};
+    E('btnPickCenter').onclick=()=>{modePickCenter=true;};
+    E('btnMyPos').onclick=()=>{navigator.geolocation.getCurrentPosition(p=>{setAnalysisCenter(p.coords.latitude,p.coords.longitude);map.setView([p.coords.latitude,p.coords.longitude],15);});};
+    E('btnLoad').onclick=()=>loadPOIs();
+    E('radiusInput').oninput=refreshCircleRadius;
+    E('btnPickBiz').onclicÅk=()=>startPickBusiness();
+    E('btnCancelPick').onclick=()=>{cancelPickBusiness();E('bizForm').style.display='none';E('btnToggleForm').textContent='➕ Registrar negocio';};
+    E('btnSaveBiz').onclick=()=>saveBusiness();
+    E('btnCSV').onclick=exportCSV; E('btnPDF').onclick=exportPDF; E('btnGEO').onclick=exportGeoJSON;
+    E('btnToggleForm').onclick=()=>{const v=E('bizForm').style.display==='block';E('bizForm').style.display=v?'none':'block';E('btnToggleForm').textContent=v?'➕ Registrar negocio':'⬆️ Ocultar formulario';};
+
+    // --- MAP CLICK ---
+    map.on('click',async e=>{
+      const {lat,lng}=e.latlng;
+      if(modePickCenter){setAnalysisCenter(lat,lng);modePickCenter=false;}
+      else if(modePickBusiness){
+        if(pickBizMarker)map.removeLayer(pickBizMarker);
+        pickBizMarker=L.marker([lat,lng]).addTo(map);
+        E('bizLat').value=lat.toFixed(6);E('bizLon').value=lng.toFixed(6);
+        const r=await reverseGeocode(lat,lng);E('bizAddress').value=`${r.address.road||''} ${r.address.house_number||''}, ${r.address.city||r.address.town||r.address.village||''}`;
+      }
+    });
+  </script>
+</body>
+</html>
